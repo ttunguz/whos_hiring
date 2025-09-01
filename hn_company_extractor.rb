@@ -13,6 +13,7 @@ class HNCompanyExtractor
   def initialize(options = {})
     @logger = Logger.new(STDOUT)
     @logger.level = options[:debug] ? Logger::DEBUG : Logger::INFO
+    @limit = options[:limit] || nil
     @attio_script = File.expand_path('~/.claude/custom_tools_src/find_attio_company.rb')
     @validate_script = File.expand_path('~/.claude/custom_tools_src/validate_and_add_company.rb')
     @companies_found = []
@@ -31,9 +32,10 @@ class HNCompanyExtractor
     job_posts = fetch_job_posts(item_id)
     @logger.info "Found #{job_posts.length} job posts"
 
-    # Process each job post
-    job_posts.each_with_index do |post, index|
-      @logger.debug "Processing post #{index + 1}/#{job_posts.length}"
+    # Process each job post (with optional limit for testing)
+    posts_to_process = @limit ? job_posts.first(@limit) : job_posts
+    posts_to_process.each_with_index do |post, index|
+      @logger.debug "Processing post #{index + 1}/#{posts_to_process.length}"
       process_job_post(post)
     end
 
@@ -177,98 +179,150 @@ class HNCompanyExtractor
   end
 
   def extract_url(text)
-    # Look for URLs in various formats
+    # Look for URLs in various formats, prioritizing likely company websites
     url_patterns = [
-      /https?:\/\/[^\s<>"{}|\\^`\[\]]+/,
-      /www\.[^\s<>"{}|\\^`\[\]]+/,
-      /[a-zA-Z0-9][a-zA-Z0-9-]*[a-zA-Z0-9]*\.[a-zA-Z]{2,}/
+      /https?:\/\/(?:www\.)?[a-zA-Z0-9][a-zA-Z0-9-]*[a-zA-Z0-9]*\.[a-zA-Z]{2,}(?:\/[^\s<>"{}|\\^`\[\]]*)?/,
+      /www\.[a-zA-Z0-9][a-zA-Z0-9-]*[a-zA-Z0-9]*\.[a-zA-Z]{2,}(?:\/[^\s<>"{}|\\^`\[\]]*)?/,
+      /[a-zA-Z0-9][a-zA-Z0-9-]*[a-zA-Z0-9]*\.[a-zA-Z]{2,}(?:\/[^\s<>"{}|\\^`\[\]]*)?/
     ]
 
+    found_urls = []
+    
     url_patterns.each do |pattern|
-      match = text.match(pattern)
-      if match
-        url = match[0]
+      text.scan(pattern).each do |match|
+        url = match.is_a?(Array) ? match[0] : match
         # Clean up common URL artifacts
         url = url.gsub(/[.,;!?]+$/, '') # Remove trailing punctuation
         url = "https://#{url}" unless url.start_with?('http')
-        return url if valid_url?(url)
+        
+        if valid_company_url?(url)
+          found_urls << url
+        end
       end
     end
-
+    
+    # Return the most likely company URL
+    return find_best_company_url_from_list(found_urls) if found_urls.any?
+    
     nil
   end
 
-  def valid_url?(url)
-    uri = URI.parse(url)
-    uri.host && uri.host.include?('.') && !uri.host.match?(/\.(png|jpg|jpeg|gif|pdf)$/i)
-  rescue URI::InvalidURIError
-    false
+  def valid_company_url?(url)
+    begin
+      uri = URI.parse(url)
+      return false unless uri.host && uri.host.include?('.')
+      
+      host = uri.host.downcase
+      
+      # Filter out file extensions
+      return false if host.match?(/\.(png|jpg|jpeg|gif|pdf|doc|docx)$/i)
+      
+      # Filter out common non-company domains
+      blacklisted_domains = [
+        'linkedin.com', 'github.com', 'youtube.com', 'twitter.com', 'x.com',
+        'facebook.com', 'instagram.com', 'tiktok.com', 'reddit.com',
+        'wikipedia.org', 'medium.com', 'substack.com', 'google.com',
+        'microsoft.com', 'apple.com', 'amazon.com', 'cloudflare.com',
+        'googleapis.com', 'gstatic.com', 'bootstrapcdn.com', 'jquery.com',
+        'fontawesome.com', 'fonts.googleapis.com', 'cdnjs.cloudflare.com',
+        'unpkg.com', 'jsdelivr.net', 'node.js', 'reactjs.org', 'vuejs.org',
+        'angular.io', 'nextjs.org', 'asp.net', 'dotnet.microsoft.com',
+        'stackoverflow.com', 'stackexchange.com', 'serverfault.com',
+        'glassdoor.com', 'indeed.com', 'monster.com', 'ziprecruiter.com',
+        'crunchbase.com', 'angellist.com', 'angel.co', 'producthunt.com',
+        'techcrunch.com', 'venturebeat.com', 'wired.com', 'theverge.com'
+      ]
+      
+      # Check if domain or subdomain matches blacklist
+      return false if blacklisted_domains.any? { |bl| host.include?(bl) }
+      
+      # Filter out job board domains
+      job_boards = [
+        'greenhouse.io', 'lever.co', 'workday.com', 'jobvite.com',
+        'smartrecruiters.com', 'bamboohr.com', 'workable.com',
+        'ashbyhq.com', 'rippling.com', 'personio.com', 'recruitee.com',
+        'ycombinator.com', 'workatastartup.com'
+      ]
+      
+      return false if job_boards.any? { |jb| host.include?(jb) }
+      
+      # Prefer certain TLDs for startups
+      preferred_tlds = ['.com', '.io', '.ai', '.co', '.net', '.org', '.dev']
+      return false unless preferred_tlds.any? { |tld| host.end_with?(tld) }
+      
+      true
+    rescue URI::InvalidURIError
+      false
+    end
+  end
+
+  def find_best_company_url_from_list(urls)
+    return urls.first if urls.length == 1
+    
+    # Score URLs and return the best one
+    scored = urls.map do |url|
+      score = 0
+      domain = extract_domain(url)
+      next unless domain
+      
+      # Prefer .com domains
+      score += 3 if domain.end_with?('.com')
+      
+      # Prefer shorter domains (likely main company site)
+      score += (30 - domain.length) / 5 if domain.length < 30
+      
+      # Prefer domains without subdomains
+      score += 2 unless domain.count('.') > 1
+      
+      [url, score]
+    end.compact
+    
+    best = scored.max_by { |_, score| score }
+    best ? best[0] : urls.first
   end
 
   def search_for_company_url(company_name)
     @logger.debug "Searching for URL for company: #{company_name}"
     
     begin
-      # Use Ruby to call Claude Code's WebSearch tool
-      search_query = "#{company_name} company website"
+      # Try focused search strategies for speed
+      strategies = [
+        "#{company_name} startup",
+        "#{company_name} company website"
+      ]
       
-      # Create a temporary script to use Claude's web search
-      temp_script = "/tmp/web_search_#{Process.pid}.rb"
-      
-      script_content = <<~RUBY
-        #!/usr/bin/env ruby
-        require 'net/http'
-        require 'json'
-        require 'uri'
+      strategies.each do |query|
+        @logger.debug "Trying search query: #{query}"
         
-        # Simple web search using DuckDuckGo instant answers API
-        def search_company_url(company_name)
-          query = "\#{company_name} company"
-          encoded_query = URI.encode_www_form_component(query)
-          url = "https://api.duckduckgo.com/?q=\#{encoded_query}&format=json&no_redirect=1"
+        # Use DuckDuckGo HTML search (more reliable than API)
+        encoded_query = URI.encode_www_form_component(query)
+        search_url = "https://html.duckduckgo.com/html/?q=#{encoded_query}"
+        
+        uri = URI(search_url)
+        http = Net::HTTP.new(uri.host, uri.port)
+        http.use_ssl = true
+        http.open_timeout = 10
+        http.read_timeout = 10
+        
+        request = Net::HTTP::Get.new(uri)
+        request['User-Agent'] = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36'
+        
+        response = http.request(request)
+        
+        if response.code == '200'
+          # Extract URLs from search results
+          urls = extract_urls_from_html(response.body, company_name)
           
-          uri = URI(url)
-          response = Net::HTTP.get_response(uri)
-          
-          if response.code == '200'
-            data = JSON.parse(response.body)
-            
-            # Check Abstract URL
-            if data['AbstractURL'] && !data['AbstractURL'].empty?
-              return data['AbstractURL']
-            end
-            
-            # Check Answer
-            if data['Answer'] && data['Answer'].match?(/https?:\\/\\/[^\\s]+/)
-              url_match = data['Answer'].match(/https?:\\/\\/[^\\s]+/)
-              return url_match[0] if url_match
-            end
-            
-            # Check Results
-            if data['Results'] && data['Results'].any?
-              first_result = data['Results'].first
-              return first_result['FirstURL'] if first_result['FirstURL']
-            end
+          # Find the most relevant URL
+          url = find_best_company_url(urls, company_name)
+          if url
+            @logger.debug "Found URL via search: #{url}"
+            return url
           end
-          
-          nil
-        rescue => e
-          STDERR.puts "Search error: \#{e.message}"
-          nil
         end
         
-        puts search_company_url(ARGV[0]) if ARGV[0]
-      RUBY
-      
-      File.write(temp_script, script_content)
-      File.chmod(0755, temp_script)
-      
-      result = `ruby "#{temp_script}" "#{company_name}" 2>/dev/null`.strip
-      File.delete(temp_script) if File.exist?(temp_script)
-      
-      if result && !result.empty? && valid_url?(result)
-        @logger.debug "Found URL via search: #{result}"
-        return result
+        # Small delay between searches to be respectful
+        sleep(0.2)
       end
       
     rescue StandardError => e
@@ -278,6 +332,66 @@ class HNCompanyExtractor
     nil
   end
 
+  def extract_urls_from_html(html, company_name)
+    urls = []
+    
+    # Look for URLs in href attributes
+    html.scan(/href=['"]([^'"]+)['"]/).each do |match|
+      url = match[0]
+      next unless url.start_with?('http')
+      next if url.include?('duckduckgo.com')
+      next if url.include?('google.com')
+      next if url.include?('facebook.com')
+      next if url.include?('twitter.com')
+      next if url.include?('linkedin.com/in/')
+      
+      urls << url
+    end
+    
+    urls.uniq
+  end
+
+  def find_best_company_url(urls, company_name)
+    return nil if urls.empty?
+    
+    company_slug = company_name.downcase.gsub(/[^a-z0-9]/, '')
+    
+    # Score URLs based on relevance
+    scored_urls = urls.map do |url|
+      score = 0
+      domain = extract_domain(url)
+      next unless domain
+      
+      domain_clean = domain.gsub('www.', '').downcase
+      
+      # Higher score for company name in domain
+      if domain_clean.include?(company_slug)
+        score += 10
+      end
+      
+      # Prefer common startup domains
+      if domain_clean.end_with?('.com', '.io', '.ai', '.co', '.net')
+        score += 5
+      end
+      
+      # Avoid certain domains
+      blacklisted = ['linkedin.com', 'crunchbase.com', 'github.com', 'youtube.com', 
+                     'wikipedia.org', 'angel.co', 'glassdoor.com']
+      if blacklisted.any? { |bl| domain_clean.include?(bl) }
+        score -= 5
+      end
+      
+      # Prefer shorter domains (likely to be main company site)
+      score += (50 - domain_clean.length) / 10 if domain_clean.length < 50
+      
+      [url, score]
+    end.compact
+    
+    # Return highest scoring URL
+    best = scored_urls.max_by { |_, score| score }
+    best ? best[0] : nil
+  end
+
   def check_and_add_company(company_info)
     domain = extract_domain(company_info[:url])
     return unless domain
@@ -285,20 +399,36 @@ class HNCompanyExtractor
     @logger.debug "Checking if #{domain} exists in Attio"
     
     # Check if company exists in Attio
-    result = `ruby "#{@attio_script}" "#{domain}" 2>/dev/null`
+    result = `ruby "#{@attio_script}" "#{domain}" 2>&1`
+    exit_status = $?.exitstatus
     
-    if $?.success? && !result.strip.empty?
+    @logger.debug "Attio check result for #{domain}: exit=#{exit_status}, output='#{result.strip}'"
+    
+    # If exit status is 0 and we got meaningful output, company exists
+    if exit_status == 0 && !result.strip.empty? && !result.include?('not found') && !result.include?('No company found')
       @logger.info "Company #{company_info[:name]} (#{domain}) already exists in Attio"
       @companies_existing << company_info
     else
-      @logger.info "Adding new company #{company_info[:name]} (#{domain}) to Attio"
-      add_result = `ruby "#{@validate_script}" "#{domain}" 2>/dev/null`
+      @logger.info "Company #{company_info[:name]} (#{domain}) not found in Attio - adding now"
       
-      if $?.success?
-        @logger.info "Successfully added #{company_info[:name]} to Attio"
+      # Add company to Attio
+      add_result = `ruby "#{@validate_script}" "#{domain}" 2>&1`
+      add_exit_status = $?.exitstatus
+      
+      @logger.debug "Add result for #{domain}: exit=#{add_exit_status}, output='#{add_result.strip}'"
+      
+      if add_exit_status == 0 && !add_result.include?('Error') && !add_result.include?('Failed')
+        @logger.info "✅ Successfully added #{company_info[:name]} to Attio"
         @companies_added << company_info
+        
+        # Wait a moment for the addition to propagate
+        sleep(2)
       else
-        @logger.error "Failed to add #{company_info[:name]} to Attio"
+        @logger.error "❌ Failed to add #{company_info[:name]} to Attio: #{add_result.strip}"
+        
+        # Still track as found even if addition failed
+        company_info[:addition_failed] = true
+        @companies_found << company_info unless @companies_found.include?(company_info)
       end
     end
   end
@@ -343,6 +473,10 @@ if __FILE__ == $0
     
     opts.on("-d", "--debug", "Enable debug logging") do
       options[:debug] = true
+    end
+    
+    opts.on("-l", "--limit N", Integer, "Limit number of posts to process (for testing)") do |n|
+      options[:limit] = n
     end
     
     opts.on("-h", "--help", "Show this help message") do
